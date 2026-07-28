@@ -898,6 +898,12 @@ def convert_pdf(pdf_path: str, out_path: str, book_label: str, table_worker=None
     table_gate_on = os.environ.get("T2N_TABLE_GATE", "1") != "0"
     merge_on = os.environ.get("T2N_TABLE_MERGE", "0") == "1"  # Improvement 3, default OFF
     review_on = review_queue_enabled()  # out-of-band review markers, default OFF
+    # Some PDFs stamp every page with a download/IP watermark drawn as a separate
+    # text layer. pdfplumber reads the two layers as interleaved table cells, so
+    # table detection yields garbage that dwarfs the real text (measured on one
+    # 6032-page book: 594 MB output, 98k chars/page, 60% of lines bogus table rows).
+    # T2N_SKIP_TABLES=1 keeps the text pass and drops the table pass for such books.
+    skip_tables = os.environ.get("T2N_SKIP_TABLES", "0") == "1"
 
     # Docling table rung (default OFF: a new capability, not a fix to currently-wrong output, so
     # it follows T2N_TABLE_MERGE's convention rather than T2N_TABLE_FRAME_REJECT's). When on, the
@@ -956,7 +962,7 @@ def convert_pdf(pdf_path: str, out_path: str, book_label: str, table_worker=None
             # to the pdfplumber-only version.
             md_tables, rejects = [], []
             try:
-                if not (table_gate_on and not page_has_table_candidate(doc[i], page_text)):
+                if not skip_tables and not (table_gate_on and not page_has_table_candidate(doc[i], page_text)):
                     if docling_on:
                         for dt in table_worker.tables_for_page(pdf_path, i + 1):
                             # Ligature repair runs BEFORE _table_to_md and before the QC checks,
@@ -1030,7 +1036,7 @@ def convert_pdf(pdf_path: str, out_path: str, book_label: str, table_worker=None
             page_texts.append(page_text)
             tbls, rejects = [], []
             try:
-                if not (table_gate_on and not page_has_table_candidate(doc[i], page_text)):
+                if not skip_tables and not (table_gate_on and not page_has_table_candidate(doc[i], page_text)):
                     _pp = plumber.pages[i]
                     try:
                         tbls, rejects = _gather_page_tables(_pp, doc[i], i + 1)
