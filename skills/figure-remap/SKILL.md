@@ -20,6 +20,9 @@ not a "crop utility." The system has six explicit layers:
 ├─ Policy ─────────────────────────────────────────────┤
 │  strict = deterministic + ambiguity-intolerant      │
 │  L1 / L2 / L3 hard-fail hierarchy                   │
+├─ Junk pre-gate ─────────────────────────────────────┤
+│  pregate.verdict() on a QC-passed crop:             │
+│  chapter-banner geometry / blank → kill, no retry   │
 ├─ Backend selection ─────────────────────────────────┤
 │  Capability-based: _select_backend()                │
 │    "geometric"  | "caption_anchor" | [future]       │
@@ -177,17 +180,38 @@ Contract returned (and ONLY this — never the gate's internal shape):
 ```
 Those eight keys, no more and no fewer — `_validate()` in
 `figures/figure_remap.py` raises on any extra or missing key.
-- `qc_degraded` / `qc_skipped`: some QC checks could not run (e.g. the source
-  page render was unavailable), so a `pass` here is weaker than a fully-gated
-  one. Treat a degraded pass as "embed, but eyeball it".
+- `qc_degraded` / `qc_skipped`: one of the two BLOCKING checks could not run
+  (e.g. the source page render was unavailable), so a `pass` here is weaker
+  than a fully-gated one. Treat a degraded pass as "embed, but eyeball it". A
+  skipped advisory check never sets this — it was never gating anything.
 - `match_quality`: `exact` = deterministic geometric match · `uncertain` = a
   fallback crop (only with `--no-strict`) · `failed` = no crop. ==Branch on
   this, never on the engine method.== The precise method is logged only in a
   local QC log, deliberately kept out of the contract.
 - `status:pass` (exit 0) → `file` is a QC-passed crop; embed it.
+  ==**Embed the `file` string verbatim — never the `--out` you asked for, never
+  a name rebuilt from the `Fig_{id}_{Book}` convention.**== `file` is the
+  authoritative path and it legitimately differs from `--out`: the `auto` fast
+  path returns the book's pre-extracted image, so a template saying `.png` can
+  come back `.jpeg`. A rebuilt name is *derived from* the real one, so it reads
+  correct in review and only a machine catches it. Prove it:
+  ```bash
+  python {REPO}/figures/figure_embed_lint.py --notes-dir {NOTES_DIR} "<note.md>"
+  ```
+  exit 0 clean · 1 = MISSING (a guessed filename, or an embed written for an
+  extract that actually failed) or CASE MISMATCH (opens on Windows/macOS,
+  breaks on git and Linux) · 3 = notes dir not found = **unverifiable, not a
+  pass**.
 - `status:fail` (exit 1) → deterministic miss / hard_fail. ==NOT a wrong
   figure — a correct refusal.== Fix `--page`, escalate to vision, or leave a
   `<!-- TODO -->`.
+- `status:fail` with `reason` starting `pregate=` (exit 1, `hard_fail:false`)
+  → different animal: extraction and QC both succeeded, then the junk pre-gate
+  (`figures/pregate.py`) judged the crop to be a chapter-title banner or a
+  blank. ==Skip this fig_id entirely — do not retry, do not fix `--page`, do
+  not leave a retry TODO.== Retrying only re-crops the same banner. Applies to
+  born-digital geometric crops; the scanned `caption_anchor` path and the
+  `existing` fast path return no bbox, so the pre-gate abstains there.
 - `status:escalate` (exit 2) → non-strict only; read the page render, then
   re-call with `--bbox`.
 
@@ -283,10 +307,16 @@ which handles the ladder + QC in one call (first success wins):
 4. **Escalate** — exit code `2` → read the page render, estimate bbox,
    re-call the gate with `--bbox`
 
-QC on each candidate: deterministic checks **block** (whitespace fill
-≥80%, text-bleed <100 chars, OCR long-lines ≤7); the local vision model's
-caption match is **advisory only** (logged, never blocks — too noisy to
-gate on).
+QC on each candidate: two checks, both pure computation, both **block**
+(whitespace fill ≥80%, text-bleed <50 prose chars). **No model participates
+in QC** — a model-backed check gave the same crop different verdicts on
+repeat runs (issue #16), so nothing a vision model says can gate, and the
+QC chain no longer calls one at all. The only vision call left in the gate
+is the bbox suggestion in rung 3, which the strict default never reaches;
+its output is a proposal that must still pass the computed checks, and it
+is pinned to greedy decoding (temperature 0, top_k 1, fixed seed) so it
+does not drift between runs. Whether a QC-passed crop is *worth embedding*
+is judged downstream by the workflow's frontier-model classification step.
 
 Exit codes: `0` ok (saved to `--out`) · `2` escalate to frontier vision ·
 other → log + skip.
@@ -365,6 +395,15 @@ Caption format varies per book — calibrate first to set the correct
 - Inspect `figures/figures_manifest.json`'s `fig_id` field if present
 - Inspect existing `figures/Fig_*` filenames
 
+==**The calibration output is a list to copy from, not a rule to apply.**==
+`--book`, `--fig-id` and `--caption` are exact-match strings: paste `--caption`
+**verbatim from the converted markdown** (don't retype it, don't tidy the
+spacing, don't translate it) and take `--book` verbatim from the directory name
+under your corpus root. If the fig_id you need isn't in the manifest or the grep
+output, ==say so and stop — do not construct one from the pattern==; a
+plausible-but-wrong fig_id is what makes geometric matching claim the
+neighbouring figure.
+
 Common variants:
 - Caption marker: `FIGURE` / `Figure` / `Fig.` / `Fig` / `FIG.`
 - Separator: `-` / `.` / en-dash / em-dash
@@ -412,6 +451,12 @@ caller MUST have:
 Do not imply a batch run will "fill this in later" — each agent extracts
 its own figures on demand.
 
+==A failed extract gets a TODO comment, never an embed.== Writing
+`![[Fig_X-Y_Book.png]]` for a figure that never passed QC produces a note that
+looks complete and renders a broken link — exactly what `figure_embed_lint.py`
+exists to catch. Run the lint on every note you touched before reporting done.
+
+
 ## Legacy: batch re-extraction (rarely used now)
 
 The original batch workflow is preserved for cases where the core extractor
@@ -447,9 +492,9 @@ Everything referenced above lives under `{REPO}/figures/`:
   on-demand extraction + QC gate
 - `figure_scanned.py` — scanned/hybrid `caption_anchor` backend
 - `qc_metrics.py` — batch QC metric computation
-- `visual_check.py` — local-vision-model sample verification (used inside
-  the gate)
-- `visual_check_batch.py` — batch-mode visual-check runner
+- `visual_check.py` — legacy: local-vision-model sample verification, used
+  only by the batch tools (never by the gate or the note-writing workflow)
+- `visual_check_batch.py` — legacy: batch-mode visual-check runner
 - `batch_remap.py` — legacy: whole-book batch re-extraction
 - `test_contract.py` — regression test suite for the entrypoint contract
 - `CALIBRATION.md` — per-book quirks accumulated from batch runs (still

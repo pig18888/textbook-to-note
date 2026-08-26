@@ -254,6 +254,20 @@ md6_off, st6_off = convert(p6, "off", {"T2N_BOOK_TABLE_CHECK": "0"})
 check("case6: kill-switch silences the book-level detector",
       st6_off["warnings"] == [] and "[!warning]" not in md6_off, f"warnings={st6_off['warnings']}")
 
+# ── case 6b: en-dash caption numbering must be counted (#13) ──────────────────
+# Morgan & Mikhail 7e numbers its tables "TABLE 1–1" (en dash). The caption counter used a literal
+# [.-] separator, counted 0 captions, and silently disarmed BOTH book-level checks — the whole-book
+# equivalent of the figure-ref dash blindness fixed in #10. Tested on the regex directly (case 6
+# already exercises the counter wiring end-to-end; fitz's base-14 helv font cannot embed an en
+# dash into a fixture PDF, it comes out as "?").
+for _dash, _name in [("–", "en dash"), ("—", "em dash"), ("-", "hyphen"), (".", "period")]:
+    _hits = cv.TABLE_CAPTION_RE.findall(
+        "\n".join(f"TABLE 3{_dash}{i} Borderless summary of findings" for i in range(1, 15)))
+    check(f"case6b: captions numbered with {_name} ('TABLE 3{_dash}1') are counted",
+          len(_hits) == 14, f"hits={len(_hits)}")
+check("case6b: prose containing 'comfortable 1-2' is not a caption",
+      not cv.TABLE_CAPTION_RE.search("a comfortable 1-2 hour recovery"))
+
 # ── case 7: running-header furniture pseudo-table (T2N_TABLE_FURNITURE_REJECT) ─
 # The second fabricated-table family (faketable-rootcause.md BUG 2). Page furniture — a running
 # header, a shaded chapter bar, an e-reader nav bar — is drawn as stacked/nested rectangles that
@@ -572,6 +586,178 @@ check("partial-loss: a healthy book (ratio ~1) does not warn",
       _partial(77, 67) is False and _partial(100, 100) is False)
 check("partial-loss: a book with few captions is never judged on the ratio",
       _partial(0, 9) is False and _partial(1, 9) is False)
+
+# ── Fix 3: sideways-printed pages ───────────────────────────────────────────
+# A landscape mega-table imposed sideways on a portrait page: the page is /Rotate 0, but every
+# glyph carries a rotated text matrix. pdfplumber orders words by (top, x0) assuming upright text,
+# so it reads such a page bottom-to-top and hands back every cell character-reversed — markdown
+# that looks populated, greps clean, and is unusable. The fixture is built the way the real book is
+# (a landscape source page shown rotated into a portrait page), not by hand-rolling a text matrix,
+# so it exercises the same geometry the bug was found on (Carranza 12e TABLE 6-3, PDF p.157-384).
+SIDE_ROWS = [
+    ["Gene Symbol", "Disease Type", "Cases", "Population"],
+    ["ABCA1", "chronic", "22", "Japanese"],
+    ["ADCY9", "chronic", "41", "Japanese"],
+    ["IL4R", "aggressive", "251", "Caucasian"],
+]
+_land = fitz.open()
+_lp = _land.new_page(width=PAGE_H, height=PAGE_W)          # landscape source
+_lp.insert_text((40, 45), "TABLE 6-3  Association Study", fontsize=9)
+draw_grid(_lp, 40, 60, [130, 110, 70, 110], 22, SIDE_ROWS)
+
+p_side = tmp / "case_sideways.pdf"
+doc = fitz.open()
+pg = doc.new_page(width=PAGE_W, height=PAGE_H)             # portrait page, /Rotate 0
+pg.show_pdf_page(pg.rect, _land, 0, rotate=90)             # ...carrying the table sideways
+doc.save(str(p_side))
+doc.close()
+_land.close()
+
+import pdfplumber  # noqa: E402  (only needed for the two detector unit checks)
+
+with pdfplumber.open(str(p_side)) as _pl:
+    rot_side = cv.page_sideways_rotation(_pl.pages[0])
+with pdfplumber.open(str(p2)) as _pl:                      # the ordinary ruled table from case 2
+    rot_upright = cv.page_sideways_rotation(_pl.pages[0])
+
+check("Fix 3: a sideways page is detected and assigned a rotation",
+      rot_side in (90, 270), f"rot={rot_side}")
+check("Fix 3: an ordinary upright page is left alone",
+      rot_upright is None, f"rot={rot_upright}")
+
+md_s, st_s = convert(p_side, "sideways_on")
+md_s_off, st_s_off = convert(p_side, "sideways_off", {"T2N_SIDEWAYS": "0"})
+
+check("Fix 3: the fixture reproduces the bug when the fix is off (cells come back reversed)",
+      "1ACBA" in md_s_off, "expected reversed 'ABCA1' in the unfixed output")
+check("Fix 3: repaired output carries the cell text forward, not reversed",
+      "ABCA1" in md_s and "1ACBA" not in md_s)
+check("Fix 3: repaired output recovers the real header row",
+      "Gene Symbol" in md_s and "lobmyS eneG" not in md_s)
+check("Fix 3: the repair leaves a visible trace comment (a rewrite is never silent)",
+      "printed sideways" in md_s)
+check("Fix 3: the repair is counted in stats",
+      st_s.get("sideways_pages") == 1, f"sideways_pages={st_s.get('sideways_pages')}")
+check("Fix 3: kill-switch restores the pre-fix behavior",
+      st_s_off.get("sideways_pages") == 0 and "printed sideways" not in md_s_off)
+
+# Guard 2 — the detector that catches what the repair cannot reach (mixed-orientation pages, an
+# unexpected glyph orientation). It judges only against the page's own text layer: no word list,
+# no language assumption, and nothing is rejected without evidence from the source PDF.
+REV_PAGE_TEXT = ("Association study of periodontitis in a Japanese population. "
+                 "Multiple SNPs were genotyped.")
+check("Fix 3: cells that only match the page text reversed are rejected",
+      cv.reversed_text_reject_reason(
+          [["noitaicossA", "sititnodoirep"],
+           ["esenapaJ", "elpitluM", "noitalupop", "yduts"]], REV_PAGE_TEXT) is not None)
+check("Fix 3: ordinary forward cells are never rejected",
+      cv.reversed_text_reject_reason(
+          [["Association", "periodontitis"],
+           ["Japanese", "Multiple", "population", "study"]], REV_PAGE_TEXT) is None)
+check("Fix 3: a single reversed-looking token is not enough evidence",
+      cv.reversed_text_reject_reason([["sititnodoirep", "22"]], REV_PAGE_TEXT) is None)
+check("Fix 3: with no page text there is no oracle, so nothing is rejected",
+      cv.reversed_text_reject_reason([["sititnodoirep", "esenapaJ", "elpitluM",
+                                       "noitalupop", "yduts", "noitaicossA"]], "") is None)
+
+# Guard 2 is judged per ROW, not only over the whole table. The real shape this misses when
+# aggregated: a landscape header strip printed sideways above upright body rows (Braddom 7e
+# Table 43.1; the VA/DoD CPG appendix tables). The body's forward tokens outnumber the header's
+# reversed ones, so a table-wide ratio never trips even though the header is unreadable and every
+# body cell under it is bound to the wrong column label.
+REV_MIXED_TEXT = ("Association study of periodontitis in a Japanese population. Multiple SNPs "
+                  "were genotyped. Results by cohort, subgroup, baseline severity and follow-up "
+                  "interval are reported for every recruitment site in the registry.")
+MIXED_TABLE = [
+    ["noitaicossA", "sititnodoirep", "esenapaJ", "noitalupop", "elpitluM", "yduts"],  # sideways
+    ["cohort", "subgroup", "baseline", "severity", "interval", "registry"],           # upright
+    ["Results", "recruitment", "reported", "genotyped", "follow", "every"],           # upright
+    ["Multiple", "Association", "Japanese", "population", "periodontitis", "study"],  # upright
+]
+check("Fix 3: a sideways header row is rejected even when the body outnumbers it",
+      cv.reversed_text_reject_reason(MIXED_TABLE, REV_MIXED_TEXT) is not None)
+check("Fix 3: the mixed-table rejection names the row, not the table",
+      "one row reads reversed" in (cv.reversed_text_reject_reason(MIXED_TABLE, REV_MIXED_TEXT) or ""))
+check("Fix 3: the same table with an upright header is left alone",
+      cv.reversed_text_reject_reason(
+          [["Association", "periodontitis", "Japanese", "population", "Multiple", "study"]]
+          + MIXED_TABLE[1:], REV_MIXED_TEXT) is None)
+check("Fix 3: per-row judging does not lower the evidence bar (5 reversed tokens in a row)",
+      cv.reversed_text_reject_reason(
+          [["noitaicossA", "sititnodoirep", "esenapaJ", "noitalupop", "elpitluM"]]
+          + MIXED_TABLE[1:], REV_MIXED_TEXT) is None)
+check("Fix 3: a row mixing reversed and forward text is not rejected on the reversed half alone",
+      cv.reversed_text_reject_reason(
+          [["noitaicossA", "sititnodoirep", "esenapaJ", "noitalupop", "elpitluM", "yduts",
+            "cohort", "subgroup", "baseline", "severity", "interval", "registry",
+            "Results", "recruitment", "reported", "genotyped", "follow", "every"]],
+          REV_MIXED_TEXT) is None)
+
+# ── Fix 3 guard 2 on the Docling rung ───────────────────────────────────────
+# The upright re-parse only reaches the pdfplumber path: when Docling is on AND returns tables for
+# a page, extract_tables_md() is never called for it. Without an explicit check on that rung, a
+# sideways page whose tables Docling does return would still emit reversed cells silently, so the
+# guarantee "no reversed cells reach the markdown" would hold for one rung rather than for the
+# pipeline. Driven through convert_pdf's own table_worker seam — no Docling install needed.
+import docling_tables as _dtmod  # noqa: E402
+
+REV_PROSE = ("Association study of periodontitis in a Japanese population. Multiple SNPs were "
+             "genotyped in this cohort and the study reports allele frequencies by subgroup.")
+p_drev = tmp / "case_docling_reversed.pdf"
+_d = fitz.open()
+_dp = _d.new_page(width=PAGE_W, height=PAGE_H)
+_dp.insert_text((40, 60), REV_PROSE[:78], fontsize=9)
+_dp.insert_text((40, 76), REV_PROSE[78:], fontsize=9)
+_d.save(str(p_drev))
+_d.close()
+
+_REV_ROWS = [["noitaicossA", "sititnodoirep", "esenapaJ"],
+             ["elpitluM", "noitalupop", "yduts"]]
+
+
+class _ReversedWorker:
+    """Stands in for DoclingTableWorker: hands back one reversed table for every page."""
+
+    def tables_for_page(self, pdf_path, page_no):
+        return [_dtmod.DoclingTable(page_no=page_no, shape=(2, 3), bbox={},
+                                    rows=[r[:] for r in _REV_ROWS], cells=[])]
+
+    def status(self):
+        return {"failure_count": 0}
+
+    def close(self):
+        pass
+
+
+def _convert_with_worker(out_name, env):
+    old = {}
+    for k, v in env.items():
+        old[k] = os.environ.get(k)
+        os.environ[k] = v
+    try:
+        out = str(p_drev) + f".{out_name}.md"
+        stats = cv.convert_pdf(str(p_drev), out, "test", table_worker=_ReversedWorker())
+        return Path(out).read_text(encoding="utf-8"), stats
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+_DOC_ENV = {"T2N_DOCLING": "1", "T2N_TABLE_GATE": "0"}
+md_dr, _ = _convert_with_worker("docling_rev_on", _DOC_ENV)
+md_dr_off, _ = _convert_with_worker("docling_rev_off", dict(_DOC_ENV, T2N_SIDEWAYS="0"))
+
+check("Fix 3/docling: a reversed table from the Docling rung never reaches the markdown",
+      "sititnodoirep" not in md_dr)
+# Also pins the reject list being extended rather than replaced: the pdfplumber fallback runs
+# right after this rejection (md_tables is empty), and an assignment there would drop the notice.
+check("Fix 3/docling: the rejection is reported and survives the pdfplumber fallback",
+      "docling rung" in md_dr)
+check("Fix 3/docling: kill-switch lets it through again — the new check is what stops it",
+      "sititnodoirep" in md_dr_off and "docling rung" not in md_dr_off)
 
 # ── report ──────────────────────────────────────────────────────────────────
 fails = [r for r in results if r[1] == "FAIL"]

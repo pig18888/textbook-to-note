@@ -21,6 +21,7 @@ If books.json doesn't exist, --batch prints the expected format and exits.
 
 import fitz
 import pdfplumber
+import io
 import os
 import re
 import shutil
@@ -52,6 +53,26 @@ except Exception as _e:  # pragma: no cover - exercised only on a broken install
     qc_flags = format_trace_marker = None
     repair_ligatures = format_repair_marker = None
     _DOCLING_IMPORT_ERROR = f"{type(_e).__name__}: {_e}"
+
+# Optional machine-wide GPU lease. Only the GPU rungs take it — Surya per subprocess
+# batch, Docling for the worker's lifetime; the fitz/pdfplumber path is pure CPU and
+# must NOT hold the card. On machines without a lease broker this is a silent no-op,
+# so the pipeline needs no setup to run standalone. To integrate with one, point
+# T2N_GPU_LEASE_DIR at a directory whose `gpu_lease.py` exposes
+# `lease(name, min_free_mb=..., timeout=...)` as a context manager (blocking acquire,
+# raising on timeout — never run the GPU unleased when a broker is present).
+def _gpu_lease_ctx(name: str, min_free_mb: int = 5000, timeout: float = 7200):
+    import contextlib
+    lease_dir = os.path.expanduser(
+        os.environ.get("T2N_GPU_LEASE_DIR", "~/.claude/scripts"))
+    if lease_dir not in sys.path:
+        sys.path.insert(0, lease_dir)
+    try:
+        from gpu_lease import lease
+    except ImportError:
+        return contextlib.nullcontext()
+    return lease(name, min_free_mb=min_free_mb, timeout=timeout)
+
 
 # === Config ===
 OUTPUT_BASE = OUTPUT_DIR
@@ -525,14 +546,180 @@ def page_furniture_reject_reason(rows, bbox, page_h: float) -> str | None:
     return f"{where} band only, {chars} chars, spans {top / page_h:.0%}-{bottom / page_h:.0%} of page height"
 
 
-def extract_tables_md(plumber_page) -> tuple[list[str], list[str]]:
+# === Fix 3: sideways (rotated) text pages ===
+# A landscape mega-table is often printed sideways on a portrait page: the PAGE is /Rotate 0, but
+# every glyph carries a rotated text matrix (upright=False, matrix ≈ (0, s, -s, 0)). fitz reads such
+# a page correctly, so the page prose is fine — but pdfplumber orders words by (top, x0) on the
+# assumption that text is upright, so a line whose reading direction runs UP the page comes back
+# character-reversed ("periodontitis" → "sititnodoirep") with its columns scrambled. The markdown
+# then looks like a populated table and greps clean, which makes it the worst kind of silent
+# failure: the data is present, wrong, and unfindable. Observed on Carranza's Clinical
+# Periodontology 12e, TABLE 6-3 (PDF p.157–384, 228 pages of gene-association data).
+#
+# Two independent guards, because they fail differently:
+#   1. REPAIR — a page whose text is overwhelmingly sideways is re-parsed through an in-memory
+#      one-page copy with /Rotate set so the glyphs stand upright. pdfplumber then sees ordinary
+#      horizontal text, and both its word ordering and its ruling geometry come out right.
+#   2. DETECT — after extraction, a table whose tokens match the page's own text layer far better
+#      REVERSED than forward is rejected through the normal pseudo-table channel. This covers what
+#      repair cannot reach (mixed upright/sideways pages, an unexpected glyph orientation) and is
+#      what guarantees the pipeline never emits reversed cells silently.
+#
+# Kill-switch: T2N_SIDEWAYS=0 disables both guards (restores the pre-fix output).
+SIDEWAYS_MIN_CHARS = 40        # below this a page has too few glyphs to judge orientation
+SIDEWAYS_UPRIGHT_MAX = 0.20    # page counts as sideways when at most this fraction is upright
+REVERSED_MIN_TOKENS = 6        # need this many one-way tokens before calling a table reversed
+REVERSED_RATIO = 3.0           # reversed matches must beat forward matches by this factor
+
+_REV_TOKEN_RE = re.compile(r"[A-Za-z]{4,}")
+
+
+def sideways_enabled() -> bool:
+    return os.environ.get("T2N_SIDEWAYS", "1") != "0"
+
+
+def page_sideways_rotation(plumber_page) -> int | None:
+    """The /Rotate value that would stand this page's text upright, or None if it is already upright
+    (or too sparse, or too mixed to call). A glyph's text matrix (a, b, c, d, e, f) advances along
+    (a, b): upright text is (s, 0); text reading UP the page is (0, +s) and needs a 90° clockwise
+    turn; text reading DOWN is (0, -s) and needs 270°."""
+    try:
+        chars = plumber_page.chars
+    except Exception:
+        return None
+    if len(chars) < SIDEWAYS_MIN_CHARS:
+        return None
+    upright = up_dir = down_dir = 0
+    for c in chars:
+        if c.get("upright"):
+            upright += 1
+            continue
+        m = c.get("matrix")
+        if not m or len(m) < 2:
+            continue
+        if m[1] > 0:
+            up_dir += 1
+        elif m[1] < 0:
+            down_dir += 1
+    if upright / len(chars) > SIDEWAYS_UPRIGHT_MAX:
+        return None
+    if up_dir == down_dir == 0:
+        return None          # non-upright but no usable direction (e.g. flipped, not rotated)
+    return 90 if up_dir >= down_dir else 270
+
+
+def reversed_text_reject_reason(rows, page_text: str) -> str | None:
+    """Reject a table whose cell text matches the page's own text layer far better REVERSED than
+    forward — the signature of sideways glyphs read bottom-to-top. The page's fitz text is the
+    oracle, so this needs no word list and makes no language assumption; a table can only be
+    rejected on evidence present in the source PDF itself.
+
+    Judged per ROW as well as over the whole table. A landscape table is often imposed sideways on
+    a page that is otherwise upright — a rotated header strip above upright body rows, or a page
+    that already carries `/Rotate 90` so only some of its glyphs come back non-upright. Such a page
+    is mixed, so the repair guard cannot stand it upright; and aggregating this check over the whole
+    table lets the upright body's forward tokens outvote the reversed header, so that row reaches
+    the markdown anyway. One reversed row is enough to reject, because every body cell under a
+    reversed header is bound to a column label that was read backwards and out of order. Rejecting
+    loses no content: the page prose, which fitz read correctly, is emitted either way."""
+    if not page_text or not rows:
+        return None
+    ref = page_text.lower()
+    t_fwd = t_rev = 0
+    worst_row = None                  # (rev, fwd) of the most clearly reversed single row
+    for row in rows:
+        r_fwd = r_rev = 0
+        for cell in row:
+            if not cell:
+                continue
+            for tok in _REV_TOKEN_RE.findall(str(cell)):
+                t = tok.lower()
+                if t == t[::-1]:
+                    continue          # a palindrome carries no direction
+                in_f, in_r = t in ref, t[::-1] in ref
+                if in_f and not in_r:
+                    r_fwd += 1
+                elif in_r and not in_f:
+                    r_rev += 1
+        t_fwd += r_fwd
+        t_rev += r_rev
+        if r_rev >= REVERSED_MIN_TOKENS and r_rev >= r_fwd * REVERSED_RATIO:
+            if worst_row is None or r_rev > worst_row[0]:
+                worst_row = (r_rev, r_fwd)
+    if t_rev >= REVERSED_MIN_TOKENS and t_rev >= t_fwd * REVERSED_RATIO:
+        return (f"cell text reads reversed against the page text layer ({t_rev} tokens match only "
+                f"when reversed vs {t_fwd} forward) — sideways/rotated glyphs mis-ordered by the "
+                f"table pass")
+    if worst_row is not None:
+        r_rev, r_fwd = worst_row
+        return (f"one row reads reversed against the page text layer ({r_rev} tokens match only "
+                f"when reversed vs {r_fwd} forward in that row) — a sideways header strip on an "
+                f"otherwise upright page, so the body cells below it are bound to column labels "
+                f"that were read backwards")
+    return None
+
+
+class SidewaysReparse:
+    """Serves an upright stand-in for pages whose text is printed sideways.
+
+    `substitute()` returns the (pdfplumber page, fitz page) the table pass should actually use: the
+    originals for an ordinary page, or a rotated one-page copy when the page is sideways. Both
+    stand-ins come from the SAME rotated bytes, so the geometry `_gather_page_tables()` reads off
+    the fitz page matches the pdfplumber page it is pairing it with. The stand-in stays open until
+    the next `substitute()` or `release()` — each page is visited exactly once, so one live copy at
+    a time is enough."""
+
+    def __init__(self):
+        self._doc = None
+        self._plumber = None
+        self.repaired_pages = []
+        self.last_rotation = None      # rotation applied to the page just handed out, else None
+
+    def substitute(self, plumber_page, doc, index):
+        self.release()
+        self.last_rotation = None
+        if not sideways_enabled():
+            return plumber_page, doc[index]
+        rot = page_sideways_rotation(plumber_page)
+        if not rot:
+            return plumber_page, doc[index]
+        try:
+            one = fitz.open()
+            one.insert_pdf(doc, from_page=index, to_page=index)
+            one[0].set_rotation((doc[index].rotation + rot) % 360)
+            data = one.tobytes()
+            one.close()
+            self._doc = fitz.open("pdf", data)
+            self._plumber = pdfplumber.open(io.BytesIO(data))
+        except Exception:
+            # Repair is best-effort. On failure the original page is used and the reversed-text
+            # detector below still stops the defective table from being emitted.
+            self.release()
+            return plumber_page, doc[index]
+        self.repaired_pages.append((index + 1, rot))
+        self.last_rotation = rot
+        return self._plumber.pages[0], self._doc[0]
+
+    def release(self):
+        for obj in (self._plumber, self._doc):
+            try:
+                if obj is not None:
+                    obj.close()
+            except Exception:
+                pass
+        self._plumber = self._doc = None
+
+
+def extract_tables_md(plumber_page, page_text: str | None = None) -> tuple[list[str], list[str]]:
     """Extract tables from a pdfplumber page. Returns (markdown tables, rejection reasons).
     find_tables() is used rather than extract_tables() only to get each table's bbox — pdfplumber
     defines extract_tables() as exactly [t.extract() for t in find_tables()], so the extracted rows
-    are identical."""
+    are identical. `page_text` is the page's fitz text, used only as the oracle for the
+    reversed-text check (Fix 3); omitting it just skips that check."""
     md_tables, rejects = [], []
     page_w = float(plumber_page.width or 0)
     page_h = float(plumber_page.height or 0)
+    check_reversed = sideways_enabled()
     for table in plumber_page.find_tables():
         rows = table.extract()
         md = _table_to_md(rows)
@@ -540,7 +727,8 @@ def extract_tables_md(plumber_page) -> tuple[list[str], list[str]]:
             continue
         bbox = getattr(table, "bbox", None)
         reason = (page_frame_reject_reason(rows, bbox, page_w, page_h)
-                  or page_furniture_reject_reason(rows, bbox, page_h))
+                  or page_furniture_reject_reason(rows, bbox, page_h)
+                  or (reversed_text_reject_reason(rows, page_text) if check_reversed else None))
         if reason:
             rejects.append(reason)
             continue
@@ -607,6 +795,9 @@ def _gather_page_tables(plumber_page, fitz_page, page_num: int) -> tuple[list[di
     top_margin = TABLE_MERGE_MARGIN_FRAC * page_h
     bot_margin = page_h - TABLE_MERGE_MARGIN_FRAC * page_h
 
+    check_reversed = sideways_enabled()
+    fitz_text = fitz_page.get_text() if check_reversed else ""
+
     heading_ys = []  # y-centers of heading lines within the body band
     d = fitz_page.get_text("dict")
     for blk in d.get("blocks", []):
@@ -629,10 +820,13 @@ def _gather_page_tables(plumber_page, fitz_page, page_num: int) -> tuple[list[di
         if not md:
             continue
         # Same page-frame reject as the plain path, so the merge path cannot resurrect the defect
-        # (and cannot stitch two page-frame pseudo-tables into an even larger one).
+        # (and cannot stitch two page-frame pseudo-tables into an even larger one). The
+        # reversed-text reject rides along for the same reason: a sideways table must not reach
+        # the merge pass, where it would also drag its neighbours into a stitched mega-table.
         _bbox = getattr(t, "bbox", None)
         reason = (page_frame_reject_reason(rows, _bbox, page_w, page_h)
-                  or page_furniture_reject_reason(rows, _bbox, page_h))
+                  or page_furniture_reject_reason(rows, _bbox, page_h)
+                  or (reversed_text_reject_reason(rows, fitz_text) if check_reversed else None))
         if reason:
             rejects.append(reason)
             continue
@@ -802,7 +996,13 @@ def _book_reliability_flagged(content_loss_tables: int, total_tables: int) -> bo
     a 0-table book never divides by zero)."""
     return (total_tables >= BOOK_HIGH_FLAG_MIN_TABLES
             and content_loss_tables / total_tables >= BOOK_CONTENT_LOSS_RATE)
-TABLE_CAPTION_RE = re.compile(r'^\s*(?:TABLE|Table)\s+\d+[.\-]\d+', re.M)
+
+
+# Caption counter feeding the book-level warnings above. The separator MUST be SEP_CLASS, not a
+# literal [.-]: publishers that number tables with an en dash ("TABLE 1–1", Morgan & Mikhail 7e)
+# otherwise count 0 captions, which silently disarms BOTH whole-book table-loss checks (#13) —
+# the same dash blindness that hit figure refs in #10.
+TABLE_CAPTION_RE = re.compile(rf'^\s*(?:TABLE|Table)\s+\d+{SEP_CLASS}\d+', re.M)
 
 
 # === Core conversion ===
@@ -894,6 +1094,7 @@ def convert_pdf(pdf_path: str, out_path: str, book_label: str, table_worker=None
     total_review_flagged = 0            # tables routed to the out-of-band review queue
     review_queue_entries = []           # [(page_no, [reasons])] — a batch caller can write a manifest
     page_errors = []  # (page_num, exc_type, message) — counted, never swallowed
+    sideways = SidewaysReparse()        # Fix 3: upright stand-in for sideways-printed pages
     detect_on = os.environ.get("T2N_BOOK_TABLE_CHECK", "1") != "0"
     table_gate_on = os.environ.get("T2N_TABLE_GATE", "1") != "0"
     merge_on = os.environ.get("T2N_TABLE_MERGE", "0") == "1"  # Improvement 3, default OFF
@@ -929,6 +1130,11 @@ def convert_pdf(pdf_path: str, out_path: str, book_label: str, table_worker=None
             docling_on = False
             docling_note = "T2N_DOCLING=1 ignored: not yet supported together with T2N_TABLE_MERGE=1"
         elif table_worker is None:
+            # The lease must live exactly as long as the worker (its model sits in
+            # VRAM until close()). Crash paths self-heal: the broker reaps a lease
+            # whose holding process died.
+            _owned_worker_lease = _gpu_lease_ctx("t2n_docling")
+            _owned_worker_lease.__enter__()
             table_worker = DoclingTableWorker()
             owns_worker = True
 
@@ -961,6 +1167,7 @@ def convert_pdf(pdf_path: str, out_path: str, book_label: str, table_worker=None
             # an empty flag list, so nothing extra is emitted and the output stays byte-identical
             # to the pdfplumber-only version.
             md_tables, rejects = [], []
+            page_sideways_rot = None
             try:
                 if not skip_tables and not (table_gate_on and not page_has_table_candidate(doc[i], page_text)):
                     if docling_on:
@@ -975,6 +1182,18 @@ def convert_pdf(pdf_path: str, out_path: str, book_label: str, table_worker=None
                             dt.rows, repairs, _ = repair_ligatures(dt, doc=doc)
                             md = _table_to_md(dt.rows)
                             if md:
+                                # Fix 3 guard 2 rides on this rung too. The repair below only
+                                # reaches the pdfplumber path, so without this a sideways page
+                                # whose tables Docling DOES return would still emit reversed
+                                # cells silently — the one promise this fix has to keep is that
+                                # no rung of the ladder does that. Rejecting here also lets the
+                                # `if not md_tables` fallback hand the page to pdfplumber, which
+                                # re-parses it upright and can recover the table for real.
+                                rr = (reversed_text_reject_reason(dt.rows, page_text)
+                                      if sideways_enabled() else None)
+                                if rr:
+                                    rejects.append(f"docling rung: {rr}")
+                                    continue
                                 total_repairs += len(repairs)
                                 flags = qc_flags(dt, pdf_path=pdf_path, doc=doc)
                                 if repairs:
@@ -989,8 +1208,17 @@ def convert_pdf(pdf_path: str, out_path: str, book_label: str, table_worker=None
                         # collapse modes remain guarded by page_frame_reject_reason().
                         _pp = plumber.pages[i]
                         try:
-                            plain, rejects = extract_tables_md(_pp)
+                            # Fix 3: a sideways-printed page is re-parsed upright first, otherwise
+                            # pdfplumber reads its glyphs bottom-to-top and every cell comes back
+                            # reversed.
+                            _tp, _ = sideways.substitute(_pp, doc, i)
+                            page_sideways_rot = sideways.last_rotation
+                            plain, plumber_rejects = extract_tables_md(_tp, page_text)
+                            # Extend rather than replace: a Docling table rejected above must
+                            # still be reported even when pdfplumber then handles the page.
+                            rejects.extend(plumber_rejects)
                         finally:
+                            sideways.release()
                             _release_plumber_page(_pp)
                         md_tables = [(m, []) for m in plain]
             except Exception as e:
@@ -998,6 +1226,9 @@ def convert_pdf(pdf_path: str, out_path: str, book_label: str, table_worker=None
                 # to look identical here (both produced zero tables and zero output); now the page
                 # failures are tallied and reported, and the book-level checks below cover the rest.
                 page_errors.append((i + 1, type(e).__name__, str(e)[:200]))
+            if page_sideways_rot:
+                output.append(f"\n<!-- ⚠️ page {i+1} is printed sideways — table pass re-parsed it "
+                              f"at /Rotate {page_sideways_rot} (Fix 3) -->")
             for reason in rejects:
                 total_rejected += 1
                 output.append(f"\n<!-- ⚠️ pseudo-table rejected on page {i+1} "
@@ -1029,29 +1260,39 @@ def convert_pdf(pdf_path: str, out_path: str, book_label: str, table_worker=None
         page_texts = []
         page_tables = []
         page_rejects = []
+        page_sideways = []
         for i in range(total_pages):
             page_text, fig_count = render_page_text(doc[i], i + 1)
             total_fig_refs += fig_count
             total_captions += len(TABLE_CAPTION_RE.findall(page_text))
             page_texts.append(page_text)
-            tbls, rejects = [], []
+            tbls, rejects, rot_note = [], [], None
             try:
                 if not skip_tables and not (table_gate_on and not page_has_table_candidate(doc[i], page_text)):
                     _pp = plumber.pages[i]
                     try:
-                        tbls, rejects = _gather_page_tables(_pp, doc[i], i + 1)
+                        # Fix 3: same upright re-parse as the plain path. The stand-in supplies BOTH
+                        # pages so the fitz geometry read here matches the pdfplumber page it pairs.
+                        _tp, _tf = sideways.substitute(_pp, doc, i)
+                        rot_note = sideways.last_rotation
+                        tbls, rejects = _gather_page_tables(_tp, _tf, i + 1)
                     finally:
+                        sideways.release()
                         _release_plumber_page(_pp)
             except Exception as e:
                 page_errors.append((i + 1, type(e).__name__, str(e)[:200]))
             page_tables.append(tbls)
             page_rejects.append(rejects)
+            page_sideways.append(rot_note)
 
         emit_blocks = merge_page_tables(page_tables)
 
         for i in range(total_pages):
             output.append(f"\n<!-- page {i+1} -->\n")
             output.append(page_texts[i])
+            if page_sideways[i]:
+                output.append(f"\n<!-- ⚠️ page {i+1} is printed sideways — table pass re-parsed it "
+                              f"at /Rotate {page_sideways[i]} (Fix 3) -->")
             for reason in page_rejects[i]:
                 total_rejected += 1
                 output.append(f"\n<!-- ⚠️ pseudo-table rejected on page {i+1} "
@@ -1080,6 +1321,7 @@ def convert_pdf(pdf_path: str, out_path: str, book_label: str, table_worker=None
         # Only a worker this call created is closed here. A worker passed in by a batch caller
         # outlives this book on purpose — that is the whole point of hoisting the cold start.
         table_worker.close()
+        _owned_worker_lease.__exit__(None, None, None)
 
     # Book-level failure detection (pure detection — nothing about extraction changes here).
     warnings_out = []
@@ -1162,6 +1404,10 @@ def convert_pdf(pdf_path: str, out_path: str, book_label: str, table_worker=None
         "rejected_tables": total_rejected,
         "table_captions": total_captions,
         "page_errors": len(page_errors),
+        # Fix 3 telemetry: pages whose text was printed sideways and re-parsed upright before the
+        # table pass. Non-zero means this book contains landscape tables that the pre-fix pipeline
+        # would have emitted character-reversed.
+        "sideways_pages": len(sideways.repaired_pages),
         "warnings": warnings_out,
         # Docling rung telemetry. `docling_tables` counts tables sourced from Docling (the rest of
         # `tables` came from the pdfplumber fallback); `flagged_tables` counts tables carrying at
@@ -1872,10 +2118,14 @@ def surya_ocr_pdf(pdf_path: str, out_md_path: str, dpi: int = 300, batch_size: i
         for start in range(0, total, batch_size):
             batch = img_paths[start:start+batch_size]
             seen_in_batch = set()
-            result = subprocess.run(
-                [str(SURYA_VENV_PY), str(SURYA_ADAPTER)] + batch,
-                capture_output=True, timeout=1800
-            )
+            # Per-batch lease: each batch is its own adapter subprocess with no
+            # cross-batch state, so releasing between batches lets queued short
+            # GPU jobs slip in mid-book.
+            with _gpu_lease_ctx("t2n_surya"):
+                result = subprocess.run(
+                    [str(SURYA_VENV_PY), str(SURYA_ADAPTER)] + batch,
+                    capture_output=True, timeout=1800
+                )
             if result.returncode != 0:
                 # Windows subprocess stdout/stderr defaults to the system codepage
                 # (e.g. cp950 on a Traditional Chinese locale), not UTF-8 — decode
@@ -2194,6 +2444,8 @@ def main():
             print(f"Converting: {pdf_path}")
             stats = convert_pdf(pdf_path, out_path, label)
             print(f"[OK] {stats['pages']} pages | {stats['tables']} tables | {stats['fig_refs']} fig refs | {stats['size_kb']} KB")
+            if stats.get("sideways_pages"):
+                print(f"     {stats['sideways_pages']} sideways page(s) re-parsed upright (Fix 3)")
             if stats.get("rejected_tables"):
                 print(f"     {stats['rejected_tables']} page-frame pseudo-table(s) rejected")
             for w in stats.get("warnings", []):

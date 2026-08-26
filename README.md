@@ -1,5 +1,7 @@
 # textbook-to-note
 
+[![CI](https://github.com/drpwchen/textbook-to-note/actions/workflows/ci.yml/badge.svg)](https://github.com/drpwchen/textbook-to-note/actions/workflows/ci.yml)
+
 Turn your own PDF textbooks into an AI-searchable knowledge base and structured, fully-cited notes — figures included. A local-first pipeline that spends (almost) zero LLM tokens on the heavy lifting and reserves the frontier model for the one thing it's uniquely good at: synthesizing a note you can actually learn from.
 
 [繁體中文說明 → README.zh-TW.md](README.zh-TW.md)
@@ -89,7 +91,9 @@ See [`workflows/note-writing.md`](workflows/note-writing.md).
 
 ### 5 · Extract figures — the hard one
 
-Every book lays figures out differently, so there's no single crop rule. We use a **general geometric-matching method** (a caption owns the nearest assignable raster) behind a **deterministic QC gate**: whitespace-fill, text-bleed, and OCR-long-line checks all run *before* any AI is allowed to judge the crop — and the gate hard-fails rather than guessing, so a wrong page yields a refusal, not a wrong figure. Everything runs locally, token-frugally.
+Every book lays figures out differently, so there's no single crop rule. We use a **general geometric-matching method** (a caption owns the nearest assignable raster) behind a **deterministic QC gate**: two checks — whitespace-fill and text-bleed — both pure computation, so the same crop always gets the same verdict. No model participates in QC: a check that asks a model gave the same crop a pass on one run and a fail on the next (issue #16), so model-backed checks were removed from the chain outright, and the extraction path needs no local vision model at all. The gate hard-fails rather than guessing, so a wrong page yields a refusal, not a wrong figure. Whether a QC-passed crop is *worth embedding* is a separate judgment, made by a frontier-tier model that reads every crop before any embed (see the workflow's classification step).
+
+A crop that passes the gate then meets a second, separate question: *is this a figure at all?* A **deterministic junk pre-gate** (`figures/pregate.py`) kills chapter-title banners and blank crops on page metadata alone — no model, no per-book tuning — and tells the caller to skip that figure rather than retry it. Its calibration requirement is zero false kills on good figures, because a killed figure has no second chance; measured 0 on both of its evaluation sets.
 
 When a specific book extracts wrong, you fix *that book's* logic once, and every later extraction from it is correct. This stage has been through many iterations and is still **experimental** — it doesn't yet handle every book, and improvement PRs are very welcome. See [`figures/CALIBRATION.md`](figures/CALIBRATION.md).
 
@@ -112,7 +116,8 @@ You're probably here to have *your* AI set this up — that's the intended path:
 
 ```
 converter/    PDF/EPUB → markdown (convert.py — silent-failure + column-sort + table-gate)
-figures/      figure extraction + deterministic QC gate (figure_remap.py entrypoint)
+figures/      figure extraction + deterministic QC gate + junk pre-gate (figure_remap.py entrypoint)
+citations/    chapter-reference lint — proves every "Author Ch.N" points at a real chapter
 skills/       drop-in Claude Code skill definitions (textbook-to-md, figure-remap)
 workflows/    the note-writing algorithm (adapt to your own note system)
 docs/         architecture, OCR ladder + hardware tiers, OCR adapter contract
@@ -124,7 +129,7 @@ shared/       env-driven configuration (config.py)
 
 - Python 3.10+, `pip install -r requirements.txt`
 - **CPU-only is a first-class path** for born-digital PDFs (the common case) — no GPU needed
-- Optional, for scanned books and figure QC: an NVIDIA GPU or Apple Silicon + [Surya OCR](https://github.com/VikParuchuri/surya), [ollama](https://ollama.com) with a small vision model and `bge-m3` for embeddings — all local, nothing leaves your machine. See the hardware-tier table in [`docs/ocr-ladder.md`](docs/ocr-ladder.md).
+- Optional, for scanned books (OCR ladder) and semantic search: an NVIDIA GPU or Apple Silicon + [Surya OCR](https://github.com/VikParuchuri/surya), [ollama](https://ollama.com) with a small vision model and `bge-m3` for embeddings — all local, nothing leaves your machine. Figure extraction and its QC gate need none of this (pure computation since 0.7.1). See the hardware-tier table in [`docs/ocr-ladder.md`](docs/ocr-ladder.md).
 - Tested on Windows 11 and macOS; Windows-specific gotchas are handled in code (cp950 subprocess decoding, atomic-ish path ops)
 
 ## Bring your own books
@@ -170,3 +175,8 @@ This tool is one piece of my personal AI workflow. If you want to learn how to u
 3. [自動化流程不是設計出來的，是長出來的](https://drpwchen.com/posts/growing-your-workflow/)
 
 Full map of my tools and posts ／ 所有工具與文章的全貌 → [drpwchen.com/map](https://drpwchen.com/map/)
+
+## Support 支持
+
+覺得這個工具有幫助嗎？歡迎[請我喝飲料](https://drpwchen.com/support/) 🧋
+If this tool helped you, you can [buy me a drink](https://drpwchen.com/en/support/).
